@@ -1,0 +1,29 @@
+name: Secret resolution timing (U-F5)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  before:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ROTATED_KEY: ${{ secrets.ROTATED_KEY }}
+        run: echo "before=$(printf '%s' "$ROTATED_KEY" | sha256sum | cut -c1-12)"
+
+  rotate:
+    needs: before
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 120   # the secret is changed from outside during this window
+
+  verify:
+    needs: rotate
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ROTATED_KEY: ${{ secrets.ROTATED_KEY }}
+        run: echo "after=$(printf '%s' "$ROTATED_KEY" | sha256sum | cut -c1-12)"
