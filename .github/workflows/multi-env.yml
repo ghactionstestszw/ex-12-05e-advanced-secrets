@@ -1,0 +1,39 @@
+name: Multi-environment secrets
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  no-environment:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Environment values are invisible without an environment
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          DB_HOST: ${{ vars.DB_HOST }}
+        run: |
+          test -z "$API_KEY" || { echo "::error::API_KEY leaked outside an environment"; exit 1; }
+          test -z "$DB_HOST" || { echo "::error::DB_HOST leaked outside an environment"; exit 1; }
+          echo "OK: nothing visible"
+
+  deploy:
+    needs: no-environment
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix:
+        target: [dev, staging, production]
+    environment: ${{ matrix.target }}
+    steps:
+      - name: Check isolation
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          DB_HOST: ${{ vars.DB_HOST }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          [ "$DB_HOST" = "$TARGET-db.example.com" ] || { echo "::error::wrong DB_HOST: $DB_HOST"; exit 1; }
+          [ -n "$API_KEY" ] || { echo "::error::API_KEY missing"; exit 1; }
+          echo "$TARGET: DB_HOST=$DB_HOST, API_KEY fingerprint $(printf '%s' "$API_KEY" | sha256sum | cut -c1-12)"

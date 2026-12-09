@@ -1,0 +1,105 @@
+name: Vault OIDC lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write      # request the OIDC token
+  contents: read
+
+jobs:
+  vault:
+    runs-on: ubuntu-latest
+    services:
+      vault:
+        image: hashicorp/vault:2.2
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: lab-root-token   # lab only: in-memory dev server, gone after the job
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        ports:
+          - 8200:8200
+        options: --cap-add=IPC_LOCK
+    env:
+      VAULT_ADDR: http://127.0.0.1:8200
+    steps:
+      - name: Wait for Vault
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS "$VAULT_ADDR/v1/sys/health" >/dev/null && exit 0
+            sleep 1
+          done
+          echo "::error::Vault did not start"; exit 1
+
+      - name: Configure Vault (admin side)
+        env:
+          VAULT_CONTAINER: ${{ job.services.vault.id }}
+          REPO_ID: ${{ github.repository_id }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          v() { docker exec -i -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN=lab-root-token "$VAULT_CONTAINER" vault "$@"; }
+          v auth enable jwt
+          v write auth/jwt/config \
+            bound_issuer=https://token.actions.githubusercontent.com \
+            oidc_discovery_url=https://token.actions.githubusercontent.com
+          v kv put secret/ci/demo api_key="lab-$(openssl rand -hex 8)"
+          printf 'path "secret/data/ci/*" {\n  capabilities = ["read"]\n}\n' | v policy write ci-read -
+
+          # Role that trusts only THIS repository (by immutable ID) on main
+          cat <<EOF | v write auth/jwt/role/ci -
+          {
+            "role_type": "jwt",
+            "user_claim": "actor",
+            "bound_audiences": ["https://github.com/$OWNER"],
+            "bound_claims": { "repository_id": "$REPO_ID", "ref": "refs/heads/main" },
+            "policies": ["ci-read"],
+            "ttl": "5m"
+          }
+          EOF
+
+          # Same role, but bound to another repository -> must reject our token
+          cat <<EOF | v write auth/jwt/role/ci-wrong -
+          {
+            "role_type": "jwt",
+            "user_claim": "actor",
+            "bound_audiences": ["https://github.com/$OWNER"],
+            "bound_claims": { "repository_id": "1", "ref": "refs/heads/main" },
+            "policies": ["ci-read"],
+            "ttl": "5m"
+          }
+          EOF
+
+      - name: Read the secret with the job's OIDC token
+        id: vault
+        uses: hashicorp/vault-action@v4
+        with:
+          url: http://127.0.0.1:8200
+          method: jwt
+          role: ci
+          jwtGithubAudience: https://github.com/${{ github.repository_owner }}
+          exportEnv: false
+          secrets: secret/data/ci/demo api_key | API_KEY
+
+      - name: Use the secret (only in this step)
+        env:
+          API_KEY: ${{ steps.vault.outputs.API_KEY }}
+        run: |
+          [ "${#API_KEY}" -eq 20 ] || { echo "::error::unexpected secret"; exit 1; }
+          echo "Got API_KEY from Vault, length ${#API_KEY}"
+
+      - name: Negative test — role bound to another repository
+        id: wrong
+        continue-on-error: true      # expected to fail; asserted in the next step
+        uses: hashicorp/vault-action@v4
+        with:
+          url: http://127.0.0.1:8200
+          method: jwt
+          role: ci-wrong
+          jwtGithubAudience: https://github.com/${{ github.repository_owner }}
+          exportEnv: false
+          secrets: secret/data/ci/demo api_key | API_KEY
+
+      - name: Assert the wrong role was rejected
+        if: steps.wrong.outcome != 'failure'
+        run: |
+          echo "::error::Vault accepted a token for a role bound to another repository"
+          exit 1
