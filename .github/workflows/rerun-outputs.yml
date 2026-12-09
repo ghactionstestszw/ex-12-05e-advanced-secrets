@@ -1,0 +1,26 @@
+name: Rerun keeps needs outputs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    outputs:
+      x: ${{ steps.s.outputs.x }}
+    steps:
+      - id: s
+        run: echo "x=$RANDOM-$RANDOM" >> "$GITHUB_OUTPUT"
+  b:
+    needs: a
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          X: ${{ needs.a.outputs.x }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "attempt=$ATTEMPT x=$X"
+          [ "$ATTEMPT" -gt 1 ]
